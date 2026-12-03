@@ -651,3 +651,15 @@ if stale { handle.building.store(false, ..); handle.rebuild_pending(&app); retur
 在 Debian 10.13 amd64 容器中，根工作区通过 569 项测试，独立的 `search-cache` 通过 1,107 项测试。Linux Clippy 的未使用导入已修复。大小写搜索用例用不同的父目录保留两种文件名拼写。文件读取权限用例分别以普通用户和 root 运行，按各自的实际读取权限断言结果。
 
 Node.js 20 的前端生产构建和 279 项测试通过。`STAGE=test` 通过 40 项壳层常规测试和 3 项额外测试，含真实 inotify 事件。`STAGE=bundle` 生成 `amd64` 安装包、二进制和同名 `.sha256` 文件，导出至 `linux/dist/`。每次发布使用当次打包生成的校验值。
+
+### 9.7 银河麒麟桌面 V10 SP1 软件源核对（2026-12-03）
+
+银河麒麟桌面 V10 SP1 使用 APT，麒麟官方为该版本提供 `KYLIN-ALL 10.1` 仓库。将妙搜 0.4.0 安装包的 `Depends` 与该仓库的 `amd64` 索引逐项比对，三项直接依赖均有同名包。[麒麟官方软件源说明](https://archive.kylinos.cn/kylin/KYLIN-ALL/)
+
+| 安装包声明的直接依赖 | 麒麟索引中的版本 | 官方包索引 |
+| --- | --- | --- |
+| `libgtk-3-0` | `3.24.23-1kylin2k10` | [main](https://archive.kylinos.cn/kylin/KYLIN-ALL/dists/10.1/main/binary-amd64/Packages.gz) |
+| `libwebkit2gtk-4.0-37` | `2.28.1-1kylin1k7` | [universe](https://archive.kylinos.cn/kylin/KYLIN-ALL/dists/10.1/universe/binary-amd64/Packages.gz) |
+| `libayatana-appindicator3-1` | `0.5.4-2` | [universe](https://archive.kylinos.cn/kylin/KYLIN-ALL/dists/10.1/universe/binary-amd64/Packages.gz) |
+
+本次比对覆盖妙搜的三个直接依赖。两个包带有麒麟修订号，据此无法推断麒麟与 Debian 或 UOS 的整个软件源等同。银行定制镜像是否启用了相应组件、能否解析传递依赖，以及安装后能否启动并完成搜索，仍需在目标环境验证。当前安装包适用于 x86-64 架构。
