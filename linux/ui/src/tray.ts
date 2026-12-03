@@ -1,12 +1,14 @@
 import { invoke } from '@tauri-apps/api/tauri';
 
 /**
- * Tauri v1 迁移说明
+ * 托盘开关（Tauri v1）
  *
- * 上游用 v2 的 `@tauri-apps/api/tray` 在前端创建托盘图标。
- * v1 只能在 Rust 侧创建托盘（`linux/src-tauri/src/native_ui.rs` 的 `build_tray`），
- * 且 v1 **没有运行时移除托盘的 API**，所以这里的启用/禁用只能同步 macOS 的激活策略，
- * Linux 下为无操作（托盘常驻）。这是与上游的已知差异，记录在 PORTING.md。
+ * 上游用 v2 的 `@tauri-apps/api/tray` 在前端创建托盘图标；v1 没有 JS 托盘 API，
+ * 托盘在 Rust 侧创建（`linux/src-tauri/src/native_ui.rs` 的 `build_tray`），
+ * 前端只负责把偏好同步过去。
+ *
+ * 0.4.0 起 Rust 侧用 `SystemTrayHandle::destroy()` / `SystemTray::build()`
+ * 实现了运行时销毁与重建，所以关掉开关会真的让图标消失，不再是空实现。
  */
 let trayInitPromise: Promise<void> | null = null;
 

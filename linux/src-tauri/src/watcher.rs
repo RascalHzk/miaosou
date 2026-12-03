@@ -48,7 +48,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 /// 事件静默窗口：超过这个时间没有新事件就批量应用。
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -147,6 +147,46 @@ fn watch_budget() -> usize {
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .unwrap_or(FALLBACK_WATCH_LIMIT);
     (limit * 8 / 10).max(256)
+}
+
+/// 推给前端的单条事件（字段名与 `types/ipc.ts` 的 `RecentEventPayload` 对齐）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentEventWire {
+    path: String,
+    flag_bits: u32,
+    event_id: u64,
+    /// Unix 秒，前端 `formatTimestamp` 直接消费。
+    timestamp: i64,
+}
+
+fn unix_secs_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// 事件页签数据源：每批增量推送一次（前端最多保留 10000 条）。
+fn emit_recent_events(app: &AppHandle, events: &[RecentEventWire]) {
+    if events.is_empty() {
+        return;
+    }
+    let _ = app.emit_all("fs_events_batch", events);
+}
+
+/// 累计已处理事件数并刷新状态栏（状态栏「事件」页签的计数）。
+fn bump_processed_events(app: &AppHandle, processed: usize) {
+    static PROCESSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let total = PROCESSED.fetch_add(processed, std::sync::atomic::Ordering::Relaxed) + processed;
+    let _ = app.emit_all(
+        crate::index::EVENT_STATUS_BAR,
+        serde_json::json!({
+            "scannedFiles": total,
+            "processedEvents": total,
+            "rescanErrors": 0,
+        }),
+    );
 }
 
 fn run(
@@ -385,6 +425,17 @@ fn flush(
         })
         .collect();
 
+    // 事件页签的数据源：在交给索引消费前先留一份给前端。
+    let recent: Vec<RecentEventWire> = events
+        .iter()
+        .map(|event| RecentEventWire {
+            path: event.path.to_string_lossy().into_owned(),
+            flag_bits: event.flag.bits(),
+            event_id: event.id,
+            timestamp: unix_secs_now(),
+        })
+        .collect();
+
     let processed = events.len();
     if let Err(err) = index.apply_fs_events(events, app) {
         eprintln!("{LOG_PREFIX} 应用文件系统事件失败: {err}");
@@ -393,6 +444,11 @@ fn flush(
 
     if identity::trace_enabled() {
         eprintln!("{LOG_PREFIX} 增量更新：{processed} 个路径已重扫");
+    }
+
+    if let Some(app) = app {
+        emit_recent_events(app, &recent);
+        bump_processed_events(app, processed);
     }
 }
 
@@ -432,6 +488,10 @@ fn add_watch_tree(
 ///
 /// `search-cache` 只用它判断「目录还是文件、是否要全量重扫」；
 /// 路径已不存在时按文件处理即可（内部会走删除分支）。
+pub(crate) fn event_flag_for_public(path: &Path) -> EventFlag {
+    event_flag_for(path)
+}
+
 fn event_flag_for(path: &Path) -> EventFlag {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_dir() => EventFlag::ItemModified | EventFlag::ItemIsDir,

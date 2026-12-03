@@ -564,10 +564,14 @@ fn globstar_with_question_mark_preserves_length_constraints() {
 fn globstar_case_sensitive_vs_insensitive_variants() {
     let temp_dir = TempDir::new("globstar_case_sensitive_vs_insensitive_variants").unwrap();
     let root = temp_dir.path();
-    fs::create_dir_all(root.join("AA/Deep")).unwrap();
-    fs::create_dir_all(root.join("aa/Deep")).unwrap();
-    fs::File::create(root.join("AA/Deep/FILE.TXT")).unwrap();
-    fs::File::create(root.join("aa/Deep/file.txt")).unwrap();
+    // Separate parents preserve both spellings on case-insensitive filesystems.
+    let upper = "upper/AA/Deep/FILE.TXT";
+    let lower = "lower/aa/Deep/file.txt";
+    for path in [upper, lower] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(path).unwrap();
+    }
 
     let mut cache = SearchCache::walk_fs(root);
     let sensitive = guard_indices(cache.search_with_options(
@@ -576,10 +580,8 @@ fn globstar_case_sensitive_vs_insensitive_variants() {
         CancellationToken::noop(),
     ));
     let sensitive_names = normalize(&mut cache, &sensitive);
-    assert!(
-        sensitive_names.is_empty(),
-        "case-sensitive search with mismatched casing should yield no results"
-    );
+    assert_eq!(sensitive_names.len(), 1);
+    assert!(sensitive_names[0].ends_with(lower));
 
     let opts = SearchOptions {
         case_insensitive: true,
@@ -587,12 +589,10 @@ fn globstar_case_sensitive_vs_insensitive_variants() {
     let insensitive =
         guard_indices(cache.search_with_options("aa/**/file.txt", opts, CancellationToken::noop()));
     let insensitive_names = normalize(&mut cache, &insensitive);
-    assert!(
-        insensitive_names
-            .iter()
-            .any(|n| n.ends_with("AA/Deep/FILE.TXT")),
-        "case-insensitive search should include differently cased target"
-    );
+    assert_eq!(insensitive_names.len(), 2);
+    for path in [upper, lower] {
+        assert!(insensitive_names.iter().any(|n| n.ends_with(path)));
+    }
 }
 
 #[test]

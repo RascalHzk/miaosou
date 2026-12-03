@@ -9,7 +9,8 @@ use anyhow::{Context, Result, anyhow};
 use cardinal_sdk::{EventFlag, FsEvent, ScanType, current_event_id};
 use cardinal_syntax::{Expr, Filter, FilterKind, Term, optimize_query, parse_query};
 use fswalk::{
-    Node, NodeMetadata, WalkData, should_ignore_path, walk_it, walk_it_without_root_chain,
+    Node, NodeMetadata, WalkData, should_ignore_dir_name, should_ignore_path, walk_it,
+    walk_it_without_root_chain,
 };
 use hashbrown::HashSet;
 use namepool::NamePool;
@@ -37,6 +38,11 @@ pub struct SearchCache {
     last_event_id: u64,
     rescan_count: u64,
     pub(crate) name_index: NameIndex,
+    /// 目录名忽略规则（`node_modules`、`target`、`.git` 等）。
+    ///
+    /// 必须跟着缓存一起保存：全量扫描与增量重扫都要用同一套规则，否则「先有目录」
+    /// 与「先有事件」会得到不同的索引内容（增量把依赖目录收进来、全量又跳过）。
+    ignore_dir_names: Vec<Box<str>>,
     stop: &'static AtomicBool,
 }
 
@@ -187,11 +193,19 @@ impl SearchCache {
                      name_index,
                      last_event_id,
                      rescan_count,
+                     ignore_dir_names,
                  }| {
                     // name pool construction speed is fast enough that caching it doesn't worth it.
                     let name_index = NameIndex::construct_name_pool(name_index);
                     let slab = FileNodes::new(path, ignore_paths, include_paths, slab, slab_root);
-                    Self::new(slab, last_event_id, rescan_count, name_index, cancel)
+                    Self::new(
+                        slab,
+                        last_event_id,
+                        rescan_count,
+                        name_index,
+                        ignore_dir_names,
+                        cancel,
+                    )
                 },
             )
     }
@@ -290,8 +304,20 @@ impl SearchCache {
             slab,
             slab_root,
         );
+        let ignore_dir_names: Vec<Box<str>> = walk_data
+            .ignore_dir_names
+            .iter()
+            .map(|name| Box::from(*name))
+            .collect();
         // metadata cache inits later
-        Some(Self::new(slab, last_event_id, 0, name_index, cancel))
+        Some(Self::new(
+            slab,
+            last_event_id,
+            0,
+            name_index,
+            ignore_dir_names,
+            cancel,
+        ))
     }
 
     fn new(
@@ -299,6 +325,7 @@ impl SearchCache {
         last_event_id: u64,
         rescan_count: u64,
         name_index: NameIndex,
+        ignore_dir_names: Vec<Box<str>>,
         cancel: &'static AtomicBool,
     ) -> Self {
         Self {
@@ -306,6 +333,7 @@ impl SearchCache {
             last_event_id,
             rescan_count,
             name_index,
+            ignore_dir_names,
             stop: cancel,
         }
     }
@@ -329,6 +357,7 @@ impl SearchCache {
             last_event_id: 0,
             rescan_count: 0,
             name_index: NameIndex::default(),
+            ignore_dir_names: Vec::new(),
             stop: cancel,
         }
     }
@@ -685,11 +714,39 @@ impl SearchCache {
     }
 
     fn should_ignore(&self, path: &Path) -> bool {
-        should_ignore_path(
+        let by_path = should_ignore_path(
             path,
             self.file_nodes.ignore_paths(),
             self.file_nodes.include_paths(),
-        )
+        );
+        if by_path {
+            return true;
+        }
+        if self.ignore_dir_names.is_empty() {
+            return false;
+        }
+
+        let root = self.file_nodes.path();
+        // 监控根自身例外：把根设成 target/ 或 node_modules/ 时整棵树都必须能进来。
+        if path == root {
+            return false;
+        }
+        let dir_names: Vec<&str> = self
+            .ignore_dir_names
+            .iter()
+            .map(|name| name.as_ref())
+            .collect();
+        let include_paths = self.file_nodes.include_paths();
+
+        // 目录名规则按「路径的最后一段」匹配，而事件路径通常是文件
+        // （如 node_modules/pkg/index.js）。因此要逐级检查从根到该路径的
+        // 每一段：任一层命中即忽略，语义与全量扫描进入目录时的判断一致。
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .ancestors()
+            .skip(1) // 跳过路径自身，由下面单独处理
+            .chain(std::iter::once(path))
+            .any(|candidate| should_ignore_dir_name(candidate, include_paths, &dir_names))
     }
 
     // `Self::scan_path_recursive`function returns index of the constructed node(with metadata provided).
@@ -717,11 +774,19 @@ impl SearchCache {
         {
             self.remove_node(old_node);
         }
-        // For incremental data, we need metadata
-        let walk_data = WalkData::new(
+        // For incremental data, we need metadata. 目录名忽略规则必须一起传下去：
+        // 否则事件路径落在 node_modules/target 里时会把依赖文件收进索引，
+        // 与全量扫描的结果不一致。
+        let dir_names: Vec<&str> = self
+            .ignore_dir_names
+            .iter()
+            .map(|name| name.as_ref())
+            .collect();
+        let walk_data = WalkData::new_with_ignore_names(
             path,
             self.file_nodes.ignore_paths(),
             self.file_nodes.include_paths(),
+            &dir_names,
             true,
             || self.stop.load(Ordering::Relaxed),
         );
@@ -764,9 +829,18 @@ impl SearchCache {
 
     pub fn rescan_with_walk_data<F>(&mut self, walk_data: &WalkData<'_, F>) -> Option<()>
     where
-        F: Fn() -> bool + Send + Sync,
+        F: Fn() -> bool + Send + Sync + Copy,
     {
-        let Some(new_cache) = Self::walk_fs_with_walk_data(walk_data, self.stop) else {
+        // 调用方传入的 WalkData 可能不带目录名规则（例如只构造了 root/ignore/include）。
+        // 缓存已有的规则必须延续到本次遍历，否则重扫会把 node_modules、target
+        // 之类的依赖目录重新收进索引。
+        let inherited: Vec<&str> = self
+            .ignore_dir_names
+            .iter()
+            .map(|name| name.as_ref())
+            .collect();
+        let with_names = walk_data.with_ignore_dir_names(&inherited);
+        let Some(new_cache) = Self::walk_fs_with_walk_data(&with_names, self.stop) else {
             info!("Rescan cancelled.");
             return None;
         };
@@ -776,11 +850,17 @@ impl SearchCache {
 
     pub fn rescan(&mut self) {
         // Remove all memory consuming cache early for memory consumption in Self::walk_fs_new.
+        let dir_names: Vec<&str> = self
+            .ignore_dir_names
+            .iter()
+            .map(|name| name.as_ref())
+            .collect();
         let Some(new_cache) = Self::walk_fs_with_walk_data(
-            &WalkData::new(
+            &WalkData::new_with_ignore_names(
                 self.file_nodes.path(),
                 self.file_nodes.ignore_paths(),
                 self.file_nodes.include_paths(),
+                &dir_names,
                 false,
                 || self.stop.load(Ordering::Relaxed),
             ),
@@ -823,6 +903,7 @@ impl SearchCache {
             path: self.file_nodes.path().to_path_buf(),
             ignore_paths: self.file_nodes.ignore_paths().clone(),
             include_paths: self.file_nodes.include_paths().clone(),
+            ignore_dir_names: self.ignore_dir_names.clone(),
             slab_root: self.file_nodes.root(),
             name_index,
             slab,
@@ -843,6 +924,7 @@ impl SearchCache {
             last_event_id,
             rescan_count,
             name_index,
+            ignore_dir_names,
             stop: _,
         } = self;
         let (path, ignore_paths, include_paths, slab_root, slab) = file_nodes.into_parts();
@@ -854,6 +936,7 @@ impl SearchCache {
                 path,
                 ignore_paths,
                 include_paths,
+                ignore_dir_names,
                 slab_root,
                 slab,
                 name_index,

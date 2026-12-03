@@ -69,6 +69,7 @@ fn main() {
             commands::open_in_finder,
             commands::open_path,
             commands::get_default_watch_root,
+            commands::get_default_ignore_paths,
             commands::copy_files_to_clipboard,
             commands::toggle_quicklook,
             commands::close_quicklook,
@@ -129,7 +130,11 @@ fn main() {
                 eprintln!("[miaosou] 注册全局快捷键失败（Rootless/Wayland 环境可忽略）: {err}");
             }
 
-            // 4) 生命周期：等待前端调用 start_logic 后才会进入 Ready
+            // 4) 空闲快照：长时间没有搜索时把索引快照落盘（非消费式）。
+            //    崩溃/掉电最多丢失上一次快照之后的增量，而不是整场会话。
+            spawn_idle_snapshot_thread(handle.clone());
+
+            // 5) 生命周期：等待前端调用 start_logic 后才会进入 Ready
             lifecycle::emit_app_state(&handle);
             Ok(())
         })
@@ -199,6 +204,38 @@ fn flush_index(handle: &tauri::AppHandle) {
     };
     if let Err(err) = state.inner().flush() {
         eprintln!("[miaosou] 退出时保存索引失败: {err}");
+    }
+}
+
+/// 低频线程：空闲时对索引做一次非消费式快照。
+///
+/// 只在「索引已就绪、不在构建、距上次搜索 >= 5 分钟」时触发，
+/// 这样既不会打断搜索，也不会在用户连续操作时反复写盘。
+fn spawn_idle_snapshot_thread(handle: tauri::AppHandle) {
+    let spawned = std::thread::Builder::new()
+        .name("miaosou-idle-snapshot".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(search_activity::IDLE_CHECK_INTERVAL);
+            if lifecycle::APP_QUIT.load(Ordering::Relaxed) {
+                return;
+            }
+            if !search_activity::search_idles() {
+                continue;
+            }
+            let Some(index) = handle.try_state::<Arc<IndexHandle>>() else {
+                continue;
+            };
+            let index = index.inner().clone();
+            if !index.is_ready() || index.is_building() {
+                continue;
+            }
+            if let Err(err) = index.snapshot() {
+                eprintln!("[miaosou] 空闲快照失败: {err}");
+            }
+        });
+
+    if let Err(err) = spawned {
+        eprintln!("[miaosou] 启动空闲快照线程失败: {err}");
     }
 }
 

@@ -5,6 +5,17 @@ import type { SlabIndex } from '../../types/slab';
 import { DIRECTORY_SCOPE_OPEN_STORAGE_KEY, useFileSearch } from '../useFileSearch';
 import { SearchStatusCode } from '../../types/ipc';
 
+// index_ready 订阅被替换成可手动触发的桩，便于断言「就绪后重查」。
+let indexReadyHandler: (() => void) | null = null;
+vi.mock('../../runtime/tauriEventRuntime', () => ({
+  subscribeIndexReady: (listener: () => void) => {
+    indexReadyHandler = listener;
+    return () => {
+      indexReadyHandler = null;
+    };
+  },
+}));
+
 vi.mock('@tauri-apps/api/tauri', () => ({
   invoke: vi.fn(),
 }));
@@ -54,6 +65,7 @@ const renderReadySearchHook = async () => {
 describe('useFileSearch', () => {
   beforeEach(() => {
     window.localStorage.setItem(DIRECTORY_SCOPE_OPEN_STORAGE_KEY, 'false');
+    indexReadyHandler = null;
   });
 
   afterEach(() => {
@@ -224,5 +236,44 @@ describe('useFileSearch', () => {
       });
       expect(result.current.state.currentQuery).toBe('   ');
     });
+  });
+
+  it('re-runs the latest query when index_ready fires', async () => {
+    mockSearchSuccess();
+    const { result } = await renderReadySearchHook();
+
+    // 用户输入了新的关键字但结果尚未回来（此时 currentQuery 仍是旧的空值）。
+    act(() => {
+      result.current.updateSearchParams({ query: 'report' });
+    });
+    mockedInvoke.mockClear();
+
+    act(() => {
+      indexReadyHandler?.();
+    });
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith('search', {
+        query: 'report',
+        directoryQuery: null,
+        options: { caseInsensitive: true },
+      });
+    });
+
+    // 必须用最新输入，而不是上次成功查询的 currentQuery。
+    expect(result.current.state.currentQuery).toBe('report');
+  });
+
+  it('does not re-query on index_ready when the input is empty', async () => {
+    mockSearchSuccess();
+    await renderReadySearchHook();
+    mockedInvoke.mockClear();
+
+    act(() => {
+      indexReadyHandler?.();
+    });
+
+    // 空输入不触发额外查询（避免就绪时拉一次全量索引）。
+    expect(mockedInvoke).not.toHaveBeenCalledWith('search', expect.anything());
   });
 });

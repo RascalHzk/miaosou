@@ -12,7 +12,11 @@ use std::{
 use tracing::info;
 use typed_num::Num;
 
-const LSF_VERSION: i64 = 6;
+/// 索引格式版本。
+///
+/// 7：加入 `ignore_dir_names`。旧版本快照缺少该字段，`Num` 会在解码时直接失败 →
+/// 走全量重建，正好让增量/全量规则一致（见 `SearchCache::should_ignore`）。
+const LSF_VERSION: i64 = 7;
 
 #[derive(Serialize, Deserialize)]
 pub struct PersistentStorage {
@@ -25,6 +29,12 @@ pub struct PersistentStorage {
     pub ignore_paths: Vec<PathBuf>,
     /// Paths to include even when they fall under an ignored directory.
     pub include_paths: Vec<PathBuf>,
+    /// Directory names ignored at any depth (`node_modules`, `target`, `.git`, ...).
+    ///
+    /// 必须持久化：增量重扫要复用与全量扫描相同的规则。
+    /// 空列表表示「没有目录名规则」（例如测试构造的缓存）。
+    #[serde(default)]
+    pub ignore_dir_names: Vec<Box<str>>,
     /// Root index of the slab
     pub slab_root: SlabIndex,
     pub slab: ThinSlab<SlabNode>,

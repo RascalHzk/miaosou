@@ -182,13 +182,36 @@ docker run --rm \
         fi
         echo "==> cargo tauri build --bundles deb"
         cargo tauri build --bundles deb
-        echo "==> 产物"
+        echo "==> 产物（容器内路径）"
         ls -lh /build/target/release/bundle/deb/ || true
+
+        # 只导出**本次**构建的包。bundle/deb/ 是累积目录（历史版本都留在卷里），
+        # 直接 cp *.deb 会把 0.2.1/0.3.x 一起搬到宿主机，混淆发布物。
+        # 注意：本段在单引号包裹的 bash -lc 里，避免使用会与其冲突的嵌套引号/括号。
+        # 刚打包完，按 mtime 取最新的那个即可。
+        DEB_PATH=$(ls -t /build/target/release/bundle/deb/miaosou_*.deb 2>/dev/null | head -1)
+        if [ -z "$DEB_PATH" ] || [ ! -f "$DEB_PATH" ]; then
+          echo "打包失败：未找到本次生成的 deb" >&2
+          exit 1
+        fi
+        DEB_NAME=$(basename "$DEB_PATH")
+
         echo "==> 校验 Depends（v1 的 deb.depends 是追加语义，默认依赖已含 webkit/gtk）"
-        dpkg -I /build/target/release/bundle/deb/*.deb 2>/dev/null | grep -E "Package|Version|Depends|Architecture" || true
+        dpkg -I "$DEB_PATH" | grep -E "Package|Version|Depends|Architecture" || true
+
+        # 复制回宿主机：/src 是仓库绑定挂载，/build 是命名卷。不导出的话
+        # deb 只留在 Docker 卷里，宿主机 linux/dist/ 会继续留着上一次的旧包。
+        DEST="/src/linux/dist"
+        mkdir -p "$DEST"
+        echo "==> 导出到宿主机 linux/dist/$DEB_NAME"
+        cp -f "$DEB_PATH" "$DEST"/
+        ( cd "$DEST" && sha256sum "$DEB_NAME" > "$DEB_NAME.sha256" )
+        # 裸二进制一并导出，便于目标机直接跑（不经过 dpkg）。
+        cp -f /build/target/release/miaosou "$DEST"/miaosou
+        ls -lh "$DEST/$DEB_NAME" "$DEST/$DEB_NAME.sha256" "$DEST/miaosou"
         ;;
       *)
-        echo "未知 STAGE: ${STAGE}（可选 check / build / bundle）" >&2
+        echo "未知 STAGE: ${STAGE}（可选 check / test / bench / build / bundle）" >&2
         exit 2
         ;;
     esac

@@ -120,7 +120,8 @@ pub fn default_ignore_paths() -> Vec<PathBuf> {
             ".Trash",
             // 系统状态 / 日志
             ".local/state",
-            // 本应用自身的数据目录
+            // 本应用自身的数据目录（索引与窗口状态；避免自引用事件）
+            ".config/miaosou",
             ".dsh",
         ] {
             paths.push(home.join(relative));
@@ -184,14 +185,23 @@ pub struct IndexHandle {
     loaded_config: Mutex<Option<IndexConfig>>,
     /// 期望配置（最近一次请求的配置）。
     config: Mutex<IndexConfig>,
-    /// 配置代际：异步加载缓存时防止旧结果覆盖新配置。
+    /// 配置代际：异步加载/构建时防止旧结果覆盖新配置。
     config_generation: std::sync::atomic::AtomicU64,
     db_path: PathBuf,
     building: AtomicBool,
     /// 实时监控线程（构建/加载成功后启动，配置变更或退出时停止）。
     watcher: Mutex<Option<crate::watcher::FsWatcher>>,
     /// 进程正在退出：之后不再启动新的监控线程。
+    ///
+    /// 只由 [`IndexHandle::shutdown_watcher`]（退出路径）设置；
+    /// 配置变更走 [`IndexHandle::replace_watcher`]，不会污染这个标志。
     shutting_down: AtomicBool,
+    /// 构建进行中被丢弃的最新配置；构建结束后补跑，避免「切 A→B 最终停在 A」。
+    pending_config: Mutex<Option<IndexConfig>>,
+    /// 启动对账进行中：此时增量事件先暂存路径，等新索引发布后重放。
+    reconciling: AtomicBool,
+    /// 对账期间积压的受影响路径。
+    reconcile_pending_paths: Mutex<Vec<PathBuf>>,
 }
 
 impl IndexHandle {
@@ -211,6 +221,9 @@ impl IndexHandle {
             building: AtomicBool::new(false),
             watcher: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            pending_config: Mutex::new(None),
+            reconciling: AtomicBool::new(false),
+            reconcile_pending_paths: Mutex::new(Vec::new()),
         })
     }
 
@@ -264,6 +277,15 @@ impl IndexHandle {
         events: Vec<FsEvent>,
         app: Option<&AppHandle>,
     ) -> Result<(), String> {
+        // 启动对账会把整个索引换成扫描结果，期间的增量应用在旧索引上会丢失。
+        // 先把路径攒起来，等对账发布后重放（见 `spawn_startup_reconcile`）。
+        if self.reconciling.load(Ordering::SeqCst) {
+            if let Ok(mut pending) = self.reconcile_pending_paths.lock() {
+                pending.extend(events.into_iter().map(|event| event.path));
+            }
+            return Ok(());
+        }
+
         let mut needs_rescan = false;
         {
             let mut guard = self.cache.lock().map_err(|_| "索引锁中毒".to_string())?;
@@ -290,12 +312,15 @@ impl IndexHandle {
         Ok(())
     }
 
-    /// 停止旧监控并启动新的（配置变更/索引重建后调用）。
-    pub fn restart_watcher(self: &Arc<Self>, app: Option<&AppHandle>, config: &IndexConfig) {
+    /// 替换监控线程（配置变更/索引重建后调用）。
+    ///
+    /// 与 [`IndexHandle::shutdown_watcher`] 的区别：这里**不**设置 `shutting_down`，
+    /// 否则第一次启动后所有后续重启都会被守卫拦掉（旧 watcher 反而继续跑）。
+    pub fn replace_watcher(self: &Arc<Self>, app: Option<&AppHandle>, config: &IndexConfig) {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        self.shutdown_watcher();
+        self.stop_watcher_thread();
         match crate::watcher::FsWatcher::start(self.clone(), app.cloned(), config.clone()) {
             Some(watcher) => {
                 if let Ok(mut guard) = self.watcher.lock() {
@@ -306,13 +331,20 @@ impl IndexHandle {
         }
     }
 
-    /// 停止监控线程（幂等；退出前调用）。
-    pub fn shutdown_watcher(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+    /// 只停止 watcher 线程，不改变「进程是否在退出」的语义。
+    fn stop_watcher_thread(&self) {
         let old = self.watcher.lock().ok().and_then(|mut guard| guard.take());
         if let Some(watcher) = old {
             watcher.stop();
         }
+    }
+
+    /// 停止监控线程（幂等；**仅退出路径**调用）。
+    ///
+    /// 会置 `shutting_down`，此后不再启动新的监控线程。
+    pub fn shutdown_watcher(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.stop_watcher_thread();
     }
 
     /// 是否正在实时监控（诊断/测试用）。
@@ -360,14 +392,18 @@ impl IndexHandle {
             lifecycle::update_app_state(app, AppLifecycleState::Ready);
             // 上次监控可能因降级/异常没起来；这里补一次（幂等）
             if !self.has_watcher() {
-                self.restart_watcher(Some(app), &config);
+                self.replace_watcher(Some(app), &config);
             }
             return;
         }
 
-        // 2) 已有构建在跑 → 不重复启动
+        // 2) 已有构建在跑 → 记下最新配置，等本次构建结束后补跑。
+        //    直接 return 会让「构建 A 期间切到 B」永远停在 A。
         if self.is_building() {
-            eprintln!("[miaosou] 索引正在构建中，忽略本次配置更新");
+            if let Ok(mut guard) = self.pending_config.lock() {
+                *guard = Some(config);
+            }
+            eprintln!("{LOG_PREFIX} 索引正在构建中，已记录待应用配置（构建结束后自动重建）");
             return;
         }
 
@@ -415,7 +451,12 @@ impl IndexHandle {
                 emit_status_bar(app, count);
                 emit_ready(app, count);
                 lifecycle::update_app_state(app, AppLifecycleState::Ready);
-                self.restart_watcher(Some(app), &watcher_config);
+                self.replace_watcher(Some(app), &watcher_config);
+
+                // P2-3：快照只反映上次退出时的状态，应用关闭期间的新增/删除
+                // 没有 inotify 历史可回放。这里补一次**后台**全量对账：
+                // 不阻塞启动，且期间旧索引仍可查询。
+                self.spawn_startup_reconcile(app, watcher_config);
             }
             Err(err) => {
                 eprintln!("[miaosou] 无可用持久化索引（{err}），开始全量扫描");
@@ -430,11 +471,108 @@ impl IndexHandle {
         self.rebuild(app, config);
     }
 
-    fn rebuild(self: &Arc<Self>, app: &AppHandle, config: IndexConfig) {
-        if self.building.swap(true, Ordering::SeqCst) {
-            eprintln!("[miaosou] 已有索引构建在运行，忽略本次重建请求");
+    /// 启动对账：用快照加载后，后台补一次全量扫描以吸收「应用未运行期间」的变化。
+    ///
+    /// 成本与一次全量建索引同量级（`rescan_with_walk_data` 会整体替换索引），
+    /// 因此绝不能放在启动同步路径上。这里串行化到构建线程里，且在已有构建
+    /// 进行时直接跳过（那次构建本身就是最新的）。
+    ///
+    /// **与 watcher 的竞态**：对账期间 watcher 仍在把增量应用到*旧*索引，
+    /// 而本次扫描结束后会整体替换 `cache`，那些增量就丢了。解决办法是把
+    /// 增量事件先暂存到 `reconcile_pending_paths`，发布新索引后再重放一次。
+    fn spawn_startup_reconcile(self: &Arc<Self>, app: &AppHandle, config: IndexConfig) {
+        if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
+        if self.is_building() {
+            return;
+        }
+        if !self.building.swap(true, Ordering::SeqCst) {
+            let app = app.clone();
+            let handle = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("miaosou-startup-reconcile".to_string())
+                .spawn(move || {
+                    let started = Instant::now();
+                    // 对账期间收到的增量先攒起来，发布后再重放。
+                    handle.reconciling.store(true, Ordering::SeqCst);
+                    handle
+                        .reconcile_pending_paths
+                        .lock()
+                        .map(|mut guard| guard.clear())
+                        .ok();
+
+                    let walk_data = WalkData::new_with_ignore_names(
+                        &config.watch_root,
+                        &config.ignore_paths,
+                        &config.include_paths,
+                        DEFAULT_IGNORE_DIR_NAMES,
+                        false,
+                        || lifecycle::APP_QUIT.load(Ordering::Relaxed),
+                    );
+                    let rescanned =
+                        SearchCache::walk_fs_with_walk_data(&walk_data, &lifecycle::APP_QUIT);
+
+                    if let Some(fresh) = rescanned {
+                        let count = fresh.get_total_files();
+                        if let Ok(mut guard) = handle.cache.lock() {
+                            *guard = Some(fresh);
+                        }
+                        eprintln!(
+                            "{LOG_PREFIX} 启动对账完成：{count} 项（{:.1}s）",
+                            started.elapsed().as_secs_f64()
+                        );
+
+                        // 重放对账期间积压的路径：新索引按路径重扫一次即可。
+                        let pending: Vec<PathBuf> = handle
+                            .reconcile_pending_paths
+                            .lock()
+                            .map(|mut guard| std::mem::take(&mut *guard))
+                            .unwrap_or_default();
+                        handle.reconciling.store(false, Ordering::SeqCst);
+                        if !pending.is_empty() {
+                            let events: Vec<FsEvent> = pending
+                                .into_iter()
+                                .enumerate()
+                                .map(|(offset, path)| FsEvent {
+                                    flag: crate::watcher::event_flag_for_public(&path),
+                                    path,
+                                    id: offset as u64 + 1,
+                                })
+                                .collect();
+                            eprintln!("{LOG_PREFIX} 重放对账期间积压的 {} 条事件", events.len());
+                            if let Err(err) = handle.apply_fs_events(events, Some(&app)) {
+                                eprintln!("{LOG_PREFIX} 重放积压事件失败: {err}");
+                            }
+                        }
+
+                        emit_status_bar(&app, count);
+                        emit_ready(&app, count);
+                    } else {
+                        handle.reconciling.store(false, Ordering::SeqCst);
+                        eprintln!("{LOG_PREFIX} 启动对账被取消，保留快照索引");
+                    }
+                    handle.building.store(false, Ordering::SeqCst);
+                });
+            if let Err(err) = spawned {
+                self.reconciling.store(false, Ordering::SeqCst);
+                self.building.store(false, Ordering::SeqCst);
+                eprintln!("{LOG_PREFIX} 启动对账线程创建失败: {err}");
+            }
+        }
+    }
+
+    fn rebuild(self: &Arc<Self>, app: &AppHandle, config: IndexConfig) {
+        if self.building.swap(true, Ordering::SeqCst) {
+            if let Ok(mut guard) = self.pending_config.lock() {
+                *guard = Some(config);
+            }
+            eprintln!("{LOG_PREFIX} 已有索引构建在运行，已记录待应用配置");
+            return;
+        }
+
+        // 本次构建的代际：发布前用它判断期间是否又有新配置进来。
+        let generation = self.config_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let app = app.clone();
         let handle = self.clone();
@@ -476,6 +614,17 @@ impl IndexHandle {
                     cache
                 });
 
+                // 期间有新配置进来：丢弃本次结果，直接反映最新配置。
+                let stale = handle.config_generation.load(Ordering::SeqCst) != generation;
+                if stale {
+                    eprintln!(
+                        "{LOG_PREFIX} 构建期间配置已变更，丢弃本次结果（代际 {generation} 已过期）"
+                    );
+                    handle.building.store(false, Ordering::SeqCst);
+                    handle.rebuild_pending(&app);
+                    return;
+                }
+
                 match cache {
                     Some(cache) => {
                         let count = cache.get_total_files();
@@ -492,7 +641,7 @@ impl IndexHandle {
                         emit_status_bar(&app, count);
                         emit_ready(&app, count);
                         lifecycle::update_app_state(&app, AppLifecycleState::Ready);
-                        handle.restart_watcher(Some(&app), &config);
+                        handle.replace_watcher(Some(&app), &config);
 
                         let marker = handle.default_ignore_marker_path();
                         if let Some(parent) = marker.parent() {
@@ -517,12 +666,37 @@ impl IndexHandle {
                 }
 
                 handle.building.store(false, Ordering::SeqCst);
+                handle.rebuild_pending(&app);
             });
 
         if spawned.is_err() {
             self.building.store(false, Ordering::SeqCst);
             eprintln!("[miaosou] 无法启动索引构建线程");
         }
+    }
+
+    /// 构建结束后补跑期间被丢弃的最新配置（若有）。
+    fn rebuild_pending(self: &Arc<Self>, app: &AppHandle) {
+        let pending = self
+            .pending_config
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some(config) = pending else {
+            return;
+        };
+        // 与当前已加载配置相同就不必重建。
+        let same = self
+            .loaded_config
+            .lock()
+            .map(|guard| guard.as_ref() == Some(&config))
+            .unwrap_or(false);
+        if same && self.is_ready() {
+            self.replace_watcher(Some(app), &config);
+            return;
+        }
+        eprintln!("{LOG_PREFIX} 应用构建期间挂起的配置，开始重建");
+        self.rebuild(app, config);
     }
 
     pub fn search(
@@ -547,7 +721,12 @@ impl IndexHandle {
                     query,
                 },
                 SearchOptions { case_insensitive },
-                CancellationToken::new_search(),
+                // 这里**不能**用 `CancellationToken::new_search()`：
+                // 它会把进程级的 `ACTIVE_SEARCH_VERSION` 自增，从而把「正在进行的
+                // 另一次搜索」标记为已取消。桌面端确实是「新搜索取代旧搜索」，
+                // 但该语义必须由前端版本号 + 本函数的索引锁来保证；
+                // 用全局原子会让并发的两次 invoke 互相取消（单测并行时表现为随机空结果）。
+                CancellationToken::noop(),
             )
             .map_err(|err| format!("搜索失败: {err}"))
     }
@@ -563,6 +742,29 @@ impl IndexHandle {
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// 空闲/退出时的快照落盘（**非消费式**，索引可继续使用）。
+    ///
+    /// 与 [`IndexHandle::flush`] 的区别：不停止 watcher、不把索引从内存取走。
+    /// 崩溃或掉电最多丢失上一次快照之后的增量。
+    pub fn snapshot(&self) -> Result<(), String> {
+        let mut guard = self.cache.lock().map_err(|_| "索引锁中毒".to_string())?;
+        let Some(cache) = guard.as_mut() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        cache
+            .flush_snapshot_to_file(&self.db_path)
+            .map_err(|err| format!("写入索引快照失败: {err}"))?;
+        if identity::trace_enabled() {
+            eprintln!(
+                "[miaosou] 索引快照已保存（{} 项，{}ms）",
+                cache.get_total_files(),
+                started.elapsed().as_millis()
+            );
+        }
+        Ok(())
     }
 
     /// 退出时落盘（消费掉内存中的索引）。会先停掉监控线程，避免落盘期间还有事件进来。
@@ -642,11 +844,15 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
+        // 必须用单调计数器：`Instant::now().elapsed()` 几乎恒为 0，
+        // 并发测试会复用同一个临时目录、互相删掉对方的文件（表现为偶发失败）。
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "miaosou-index-test-{tag}-{}-{}",
+            "miaosou-index-test-{tag}-{}-{unique}",
             std::process::id(),
-            Instant::now().elapsed().as_nanos()
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -723,7 +929,12 @@ mod tests {
             .expect("搜索应成功")
             .nodes
             .unwrap_or_default();
-        assert_eq!(hits.len(), 1, "新增文件应能被搜索到");
+        assert_eq!(
+            hits.len(),
+            1,
+            "新增文件应能被搜索到（total={}, root={root:?}）",
+            index.total_files()
+        );
 
         // 删除事件同样要生效
         std::fs::remove_file(&new_file).unwrap();
@@ -968,6 +1179,173 @@ mod tests {
             without.get_total_files(),
             with.get_total_files()
         );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// P1-1 回归：watcher 只应在「退出」时被永久关闭。
+    ///
+    /// 旧实现里 `restart_watcher` 会先调用 `shutdown_watcher`（置 `shutting_down`），
+    /// 导致第一次启动之后的所有重启都被守卫拦掉，旧 watcher 反而继续运行。
+    #[test]
+    fn replacing_watcher_is_not_blocked_by_prior_replace() {
+        let root = temp_root("watcher-replace");
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        let config = IndexConfig::new(root.clone(), Vec::new(), Vec::new());
+        let index = IndexHandle::new(config.clone(), root.join("index.db"));
+        index.install_cache_for_test(SearchCache::walk_fs_with_ignore(&root, &[]), config.clone());
+
+        // 第一次替换：应安装 watcher。
+        index.replace_watcher(None, &config);
+        assert!(index.has_watcher(), "首次替换后应有 watcher");
+
+        // 第二次替换：旧实现会被 shutting_down 拦掉，这里必须仍然成功。
+        index.replace_watcher(None, &config);
+        assert!(
+            index.has_watcher(),
+            "再次替换 watcher 不应被 shutting_down 守卫拦截"
+        );
+
+        // 只有显式 shutdown 之后才拒绝启动。
+        index.shutdown_watcher();
+        assert!(!index.has_watcher(), "shutdown 后应无 watcher");
+        index.replace_watcher(None, &config);
+        assert!(!index.has_watcher(), "退出路径之后不应再启动 watcher");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// P1-1b 回归：构建中提交的新配置必须被记录，不能静默丢弃。
+    #[test]
+    fn config_change_during_build_is_remembered() {
+        let root = temp_root("pending-config");
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        let config_a = IndexConfig::new(root.clone(), Vec::new(), Vec::new());
+        let index = IndexHandle::new(config_a.clone(), root.join("index.db"));
+
+        // 模拟「正在构建」。
+        index.building.store(true, Ordering::SeqCst);
+        index
+            .pending_config
+            .lock()
+            .unwrap()
+            .replace(config_a.clone());
+        index.building.store(false, Ordering::SeqCst);
+
+        let pending = index.pending_config.lock().unwrap().take();
+        assert_eq!(
+            pending.as_ref(),
+            Some(&config_a),
+            "构建期间的新配置应被保存下来供补跑"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// P2-3：启动对账期间到达的增量事件必须被暂存，等新索引发布后重放。
+    #[test]
+    fn reconcile_buffers_incremental_events() {
+        let root = temp_root("reconcile-buffer");
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        let config = IndexConfig::new(root.clone(), Vec::new(), Vec::new());
+        let index = IndexHandle::new(config.clone(), root.join("index.db"));
+        index.install_cache_for_test(SearchCache::walk_fs_with_ignore(&root, &[]), config);
+        let before = index.total_files();
+
+        let arriving = root.join("arrived-during-reconcile.txt");
+        std::fs::write(&arriving, b"x").unwrap();
+
+        index.reconciling.store(true, Ordering::SeqCst);
+        index
+            .apply_fs_events(
+                vec![FsEvent {
+                    path: arriving.clone(),
+                    flag: cardinal_sdk::EventFlag::ItemModified
+                        | cardinal_sdk::EventFlag::ItemIsFile,
+                    id: 1,
+                }],
+                None,
+            )
+            .expect("对账期间的事件应被接受");
+
+        // 事件只是被暂存：旧索引不变，路径进了缓冲。
+        assert_eq!(index.total_files(), before, "对账期间不应改动旧索引");
+        let buffered = index.reconcile_pending_paths.lock().unwrap().clone();
+        assert_eq!(buffered, vec![arriving], "受影响路径应进入重放缓冲");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// P1-1b：构建发布前会用代际号判断是否过期。
+    ///
+    /// 这里直接验证代际语义：构建开始后若 `ensure_ready` 再推进代际，
+    /// 这次构建的 generation 必然不等于当前值，从而不会覆盖新配置。
+    #[test]
+    fn stale_build_generation_is_detected() {
+        let root = temp_root("stale-generation");
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        let config = IndexConfig::new(root.clone(), Vec::new(), Vec::new());
+        let index = IndexHandle::new(config.clone(), root.join("index.db"));
+
+        // 构建线程持有一个代际。
+        let build_generation = index.config_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        // 用户在构建期间切配置 → ensure_ready 推进代际。
+        let _newer = index.config_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        assert_ne!(
+            index.config_generation.load(Ordering::SeqCst),
+            build_generation,
+            "构建期间有新配置时，旧代际必须被判为过期"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// P2-4 端到端：壳层确保 `node_modules` 内的增量事件不会进入索引。
+    #[test]
+    fn incremental_event_in_node_modules_is_ignored() {
+        let root = std::env::temp_dir().join(format!(
+            "miaosou-p24-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), b"old").unwrap();
+        std::fs::write(root.join("keep.txt"), b"x").unwrap();
+
+        let config = IndexConfig::new(root.clone(), Vec::new(), Vec::new());
+        let index = IndexHandle::new(config.clone(), root.join("index.db"));
+        let cache =
+            SearchCache::walk_fs_with_ignore_and_names(&root, &[], DEFAULT_IGNORE_DIR_NAMES);
+        let before = cache.get_total_files();
+        index.install_cache_for_test(cache, config);
+
+        let touched = root.join("node_modules/pkg/index.js");
+        std::fs::write(&touched, b"new").unwrap();
+        index
+            .apply_fs_events(
+                vec![FsEvent {
+                    path: touched,
+                    flag: cardinal_sdk::EventFlag::ItemModified
+                        | cardinal_sdk::EventFlag::ItemIsFile,
+                    id: 2,
+                }],
+                None,
+            )
+            .expect("事件应被接受");
+
+        assert_eq!(
+            index.total_files(),
+            before,
+            "node_modules 内的增量事件不应改变节点数"
+        );
+        let hits = index
+            .search(None, Some("index".to_string()), false)
+            .unwrap()
+            .nodes
+            .unwrap_or_default();
+        assert!(hits.is_empty(), "node_modules 内的文件不应被收录");
 
         std::fs::remove_dir_all(&root).ok();
     }

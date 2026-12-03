@@ -2,6 +2,7 @@ import { useReducer, useRef, useCallback, useEffect, useState } from 'react';
 import type { MutableRefObject } from 'react';
 import { invoke } from '@tauri-apps/api/tauri';
 import { SEARCH_DEBOUNCE_MS } from '../constants';
+import { subscribeIndexReady } from '../runtime/tauriEventRuntime';
 import {
   SearchStatusCode,
   type AppLifecycleStatus,
@@ -400,6 +401,24 @@ export function useFileSearch(): UseFileSearchResult {
   );
 
   useEffect(() => cancelPendingSearches, [cancelPendingSearches]);
+
+  // 索引就绪/重建完成时重跑一次查询。
+  //
+  // 冷启动时首次搜索可能早于索引加载完成，后端会返回空数组；没有这个监听，
+  // 界面会一直停在「没有匹配结果」。注意**必须用最新输入**重查：
+  // `currentQuery` 是上次成功查询的值，用户正在输入时用它会把新内容覆盖掉。
+  useEffect(() => {
+    const unlisten = subscribeIndexReady(() => {
+      const latest = latestSearchRef.current;
+      // 索引就绪时若用户已清空输入，不必触发一次全量查询。
+      if (!latest.query && !activeDirectoryQuery(latest)) {
+        return;
+      }
+      cancelTimer(debounceTimerRef);
+      void handleSearch();
+    });
+    return unlisten;
+  }, [handleSearch]);
 
   useEffect(() => {
     if (!hasInitialSearchRunRef.current) {

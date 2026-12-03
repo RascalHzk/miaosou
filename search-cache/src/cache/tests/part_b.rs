@@ -1517,3 +1517,50 @@ fn test_scan_paths_large_chain_collapse() {
     let out = scan_paths(events);
     assert_eq!(out, vec![PathBuf::from("/long")]);
 }
+
+/// P2-4 回归：增量重扫必须应用与全量扫描相同的目录名忽略规则。
+///
+/// 现场问题：项目里已有 `node_modules`，编辑其下的文件会触发事件；
+/// `scan_path_recursive` 之前用 `WalkData::new`（目录名规则为空），
+/// 于是依赖文件被收进索引，而全量扫描会跳过它们。
+#[test]
+fn incremental_scan_honors_ignore_dir_names() {
+    let temp_dir = TempDir::new("incremental_ignore_dir_names").unwrap();
+    let root = temp_dir.path();
+
+    std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    std::fs::write(root.join("node_modules/pkg/index.js"), b"old").unwrap();
+    std::fs::write(root.join("keep.txt"), b"x").unwrap();
+
+    // 全量：按目录名忽略 node_modules
+    let names = ["node_modules"];
+    let mut cache = SearchCache::walk_fs_with_ignore_and_names(root, &[], &names);
+    let before = cache.get_total_files();
+    assert!(
+        cache.search("index").unwrap().is_empty(),
+        "全量扫描不应收录 node_modules 里的文件"
+    );
+
+    // 增量：模拟 node_modules 内的文件被修改
+    let touched = root.join("node_modules/pkg/index.js");
+    std::fs::write(&touched, b"new content").unwrap();
+    cache
+        .handle_fs_events(vec![FsEvent {
+            path: touched,
+            flag: EventFlag::ItemModified | EventFlag::ItemIsFile,
+            id: 2,
+        }])
+        .expect("事件应被接受");
+
+    let hits = cache.search("index").unwrap();
+    assert!(
+        hits.is_empty(),
+        "增量重扫也不应把 node_modules 收进索引，实际命中 {} 条",
+        hits.len()
+    );
+    assert_eq!(
+        cache.get_total_files(),
+        before,
+        "被忽略目录的增量事件不应改变节点数"
+    );
+}

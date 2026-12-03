@@ -233,6 +233,26 @@ impl<'w, F: Fn() -> bool> WalkData<'w, F> {
         should_ignore_path(path, self.ignore_directories, self.include_paths)
     }
 
+    /// 只替换目录名忽略规则，其余（root/ignore/include/metadata/cancel）保持不变。
+    ///
+    /// 用途：重扫时沿用缓存已有的目录名规则。`cancel` 是私有字段，外部无法
+    /// 自行重建等价的 `WalkData`，所以要求 `F: Copy` 由这里复制。
+    pub fn with_ignore_dir_names(&self, ignore_dir_names: &'w [&'w str]) -> Self
+    where
+        F: Copy,
+    {
+        Self {
+            num_files: AtomicUsize::new(0),
+            num_dirs: AtomicUsize::new(0),
+            cancel: self.cancel,
+            root_path: self.root_path,
+            ignore_directories: self.ignore_directories,
+            include_paths: self.include_paths,
+            ignore_dir_names,
+            need_metadata: self.need_metadata,
+        }
+    }
+
     fn should_ignore_dir_name(&self, path: &Path) -> bool {
         should_ignore_dir_name(path, self.include_paths, self.ignore_dir_names)
     }
