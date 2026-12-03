@@ -75,7 +75,7 @@
 从 [Releases](https://github.com/RascalHzk/miaosou/releases) 下载 deb：
 
 ```bash
-sudo dpkg -i miaosou_0.4.0_amd64.deb
+sudo dpkg -i miaosou_0.4.1_amd64.deb
 # 如提示缺依赖
 sudo apt-get -f install
 miaosou
@@ -218,7 +218,7 @@ Measured with a release build in a Debian 10 container (matching UOS V20: x86_64
 Download the deb from [Releases](https://github.com/RascalHzk/miaosou/releases):
 
 ```bash
-sudo dpkg -i miaosou_0.4.0_amd64.deb
+sudo dpkg -i miaosou_0.4.1_amd64.deb
 sudo apt-get -f install   # only if dependencies are missing
 miaosou
 ```

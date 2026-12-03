@@ -32,7 +32,7 @@
 | `cargo check` / `cargo build`（macOS） | ✅ 通过（tauri 1.8.3，链接 + 资源嵌入 OK） |
 | 本机冒烟运行（窗口 + 全局快捷键注册） | ✅ 通过（8s 存活，无 panic） |
 | Debian 10 容器内 `cargo check` / `cargo build`（webkit 4.0 链接） | ✅ 通过（产物 8.2MB x86-64，GLIBC ≤ 2.28） |
-| Debian 10 容器内 `deb` 打包 | ✅ 通过（**4.1MB / miaosou 0.4.0**，含 UI + 索引 + 实时监控 + 图标/缩略图/剪贴板 + AppStream 元数据） |
+| Debian 10 容器内 `deb` 打包 | ✅ 通过（**miaosou 0.4.1 / amd64**，含 UI + 索引 + 实时监控 + 图标/缩略图/剪贴板 + AppStream 元数据） |
 | UOS V20 实机出图 / 中文输入 / 完整链路 | ✅ 已实机验证（0.4.0 的修复来自实机反馈；新版本仍需回归） |
 | 真实索引（fswalk + search-cache + slab-mmap 持久化） | ✅ 已完成（12 单测含持久化往返与旧数据迁移，运行时自检通过） |
 | inotify 实时监控（去抖/预算保护/降级对账） | ✅ 已完成（真实事件流测试：macOS + Debian 10） |
@@ -135,15 +135,15 @@ STAGE=bundle ./linux/scripts/build-debian10.sh
 
 | 文件 | 说明 |
 |---|---|
-| `linux/dist/miaosou_0.4.0_amd64.deb` | 4.2MB，含 UI、索引、实时监控、图标、缩略图、剪贴板和文件定位。依赖 `libayatana-appindicator3-1`、`libwebkit2gtk-4.0-37`、`libgtk-3-0`。 |
+| `linux/dist/miaosou_0.4.1_amd64.deb` | 含 UI、索引、实时监控、图标、缩略图、剪贴板和文件定位。依赖 `libayatana-appindicator3-1`、`libwebkit2gtk-4.0-37`、`libgtk-3-0`。 |
 | `linux/dist/miaosou` | `ELF 64-bit x86-64`，动态链接，**GLIBC ≤ 2.28** |
 
-打包脚本将安装包及其 `.sha256` 文件写入 `linux/dist/`。在该目录运行 `sha256sum -c miaosou_0.4.0_amd64.deb.sha256` 可校验本次构建的安装包。
+打包脚本将安装包及其 `.sha256` 文件写入 `linux/dist/`。在该目录运行 `sha256sum -c miaosou_0.4.1_amd64.deb.sha256` 可校验本次构建的安装包。
 
 在 UOS V20 上安装后：
 
 ```bash
-sudo dpkg -i miaosou_0.4.0_amd64.deb
+sudo dpkg -i miaosou_0.4.1_amd64.deb
 miaosou
 # 若出现白屏/花屏（webkit 2.38 + 老内核）：
 WEBKIT_DISABLE_DMABUF_RENDERER=1 miaosou
@@ -188,7 +188,7 @@ echo 'fs.inotify.max_user_watches=524288' | sudo tee /etc/sysctl.d/99-miaosou.co
 **安装 / 升级 / 回滚**（离线包由运维统一分发）：
 
 ```bash
-sudo dpkg -i miaosou_0.4.0_amd64.deb        # 安装或升级
+sudo dpkg -i miaosou_0.4.1_amd64.deb        # 安装或升级
 sudo apt-get -f install                     # 若提示缺依赖（正常 UOS 桌面环境已自带）
 miaosou                                     # 从应用菜单或终端启动
 
