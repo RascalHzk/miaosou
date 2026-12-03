@@ -327,6 +327,9 @@ function App() {
     if (!initialFetchCompleted) return 'loading';
     if (showLoadingUI) return 'loading';
     if (searchError) return 'error';
+    // 索引仍在初始化/重建时，「0 条结果」不代表真的没有匹配：
+    // 显示 loading 比显示空态更准确（空查询 + 索引未就绪尤其明显）。
+    if (results.length === 0 && lifecycleState !== 'Ready') return 'loading';
     if (results.length === 0) return 'empty';
     return 'results';
   })();

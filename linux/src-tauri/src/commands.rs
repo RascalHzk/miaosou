@@ -385,6 +385,27 @@ pub fn get_default_watch_root() -> String {
         .into_owned()
 }
 
+/// 平台默认忽略表（单一事实源）。
+///
+/// 前端不再内置一份副本：两份表曾经漂移，导致后端新增的规则（如
+/// `/var/lib/snapd`、`~/.config/miaosou`）在真实启动路径下从不生效。
+#[tauri::command]
+pub fn get_default_ignore_paths() -> Vec<String> {
+    crate::index::default_ignore_paths()
+        .into_iter()
+        .map(|path| {
+            // 主目录下的路径回显成 `~/xxx`，与设置页的展示习惯一致。
+            match crate::index::home_dir() {
+                Some(home) => match path.strip_prefix(&home) {
+                    Ok(rest) => format!("~/{}", rest.to_string_lossy()),
+                    Err(_) => path.to_string_lossy().into_owned(),
+                },
+                None => path.to_string_lossy().into_owned(),
+            }
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn open_in_finder(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || crate::reveal::reveal(Path::new(&path)))

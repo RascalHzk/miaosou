@@ -74,6 +74,7 @@ const toFileDropPayload = (event: TauriEvent<FileDropEvent>): FileDropPayload =>
 };
 
 const statusBarUpdateListeners = new Set<Listener<StatusBarUpdatePayload>>();
+const indexReadyListeners = new Set<Listener<{ docCount: number }>>();
 const lifecycleStateListeners = new Set<Listener<AppLifecycleStatus>>();
 const quickLaunchListeners = new Set<Listener<void>>();
 const fsEventsBatchListeners = new Set<Listener<RecentEventPayload[]>>();
@@ -161,6 +162,14 @@ export const initializeTauriEventRuntime = (): Promise<void> => {
       }).catch((error) => {
         console.error('Failed to register app_lifecycle_state listener', error);
       }),
+      listen<{ docCount?: number } | null | undefined>('index_ready', (event) => {
+        // 索引就绪/重建完成：前端用它重跑当前查询（见 useFileSearch）。
+        const payload = event.payload;
+        const docCount = typeof payload?.docCount === 'number' ? payload.docCount : 0;
+        emit(indexReadyListeners, { docCount });
+      }).catch((error) => {
+        console.error('Failed to register index_ready listener', error);
+      }),
       listen('quick_launch', () => {
         emit(quickLaunchListeners, undefined);
       }).catch((error) => {
@@ -212,6 +221,11 @@ export const subscribeStatusBarUpdate = (
 export const subscribeLifecycleState = (listener: Listener<AppLifecycleStatus>): UnlistenFn => {
   void initializeTauriEventRuntime();
   return subscribe(lifecycleStateListeners, listener);
+};
+
+export const subscribeIndexReady = (listener: Listener<{ docCount: number }>): UnlistenFn => {
+  void initializeTauriEventRuntime();
+  return subscribe(indexReadyListeners, listener);
 };
 
 export const subscribeQuickLaunch = (listener: () => void): UnlistenFn => {

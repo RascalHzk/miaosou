@@ -103,15 +103,14 @@ echo 'fs.inotify.max_user_watches=524288' | sudo tee /etc/sysctl.d/99-miaosou.co
 ```bash
 # 内核 crates（macOS 开发机同样可跑）
 cargo test --workspace
-
-# Linux 壳（Tauri v1）
-cd linux/src-tauri
-cargo test --features custom-protocol
-cargo clippy --all-targets --features custom-protocol -- -D warnings
+cargo test --manifest-path search-cache/Cargo.toml
 
 # 前端
-cd linux/ui
-npm ci && npm test && npm run build
+(cd linux/ui && npm ci && npm test && npm run build)
+
+# Linux 壳（Tauri v1）
+cargo test --manifest-path linux/src-tauri/Cargo.toml --features custom-protocol
+cargo clippy --manifest-path linux/src-tauri/Cargo.toml --all-targets --features custom-protocol -- -D warnings
 ```
 
 Debian 10（对齐 UOS V20 的 glibc 2.28 基线）容器构建：
@@ -139,9 +138,10 @@ fswalk/          文件系统扫描
 ### 已知限制
 
 - 不做内置预览：双击 / `Ctrl+O` / 右键统一用系统默认程序打开
-- `tag:` 标签过滤暂不支持
+- `tag:` 标签过滤暂不支持：查询会返回明确的「仅 macOS 支持」错误（不会被静默忽略）
 - Wayland 下全局快捷键受 Tauri v1 限制（依赖 X11 grab）
 - inotify 额度不足时，深层目录只能依赖周期对账
+- 启动时先用持久化索引立即可用，随后在**后台**补一次全量对账，以吸收应用未运行期间的增删（大目录树上会占一段 CPU/IO）
 
 ### 许可证
 
@@ -245,15 +245,14 @@ The kernel crates required to build are vendored in this repository:
 ```bash
 # kernel crates
 cargo test --workspace
-
-# Linux shell (Tauri v1)
-cd linux/src-tauri
-cargo test --features custom-protocol
-cargo clippy --all-targets --features custom-protocol -- -D warnings
+cargo test --manifest-path search-cache/Cargo.toml
 
 # frontend
-cd linux/ui
-npm ci && npm test && npm run build
+(cd linux/ui && npm ci && npm test && npm run build)
+
+# Linux shell (Tauri v1)
+cargo test --manifest-path linux/src-tauri/Cargo.toml --features custom-protocol
+cargo clippy --manifest-path linux/src-tauri/Cargo.toml --all-targets --features custom-protocol -- -D warnings
 ```
 
 Debian 10 container build (matches the UOS V20 glibc 2.28 baseline):
@@ -281,9 +280,10 @@ fswalk/          filesystem walker
 ### Known limitations
 
 - No built-in preview: double-click / `Ctrl+O` / context menu open the system default application
-- `tag:` filtering is not supported yet
+- `tag:` filtering is not supported: the query returns an explicit "macOS only" error instead of being silently ignored
 - Global shortcuts under Wayland are limited by Tauri v1 (X11 grab)
 - When the inotify budget is insufficient, deep directories rely on periodic reconciliation
+- Startup serves the persisted index immediately, then runs a **background** full reconciliation to pick up changes made while the app was not running (this costs CPU/IO on very large trees)
 
 ### License
 

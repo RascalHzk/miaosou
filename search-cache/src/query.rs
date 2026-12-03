@@ -3,7 +3,8 @@ use crate::{
     SlabNodeMetadataCompact, build_segment_matchers, cache::NAME_POOL,
 };
 use anyhow::{Result, anyhow, bail};
-use cardinal_syntax::{ArgumentKind, Expr, Filter, FilterArgument, FilterKind, Term};
+use cardinal_syntax::{Expr, Filter, FilterArgument, FilterKind, Term};
+#[cfg(target_os = "macos")]
 use file_tags::{read_tags_from_path, search_tags_using_mdfind};
 use fswalk::NodeFileType;
 use hashbrown::HashSet;
@@ -19,7 +20,17 @@ pub(crate) const CONTENT_BUFFER_BYTES: usize = 64 * 1024;
 /// Threshold for switching from iterating file metadata to using Spotlight (mdfind).
 /// When the base set exceeds this size, Spotlight's indexed search is faster than
 /// reading xattr metadata for each file individually.
+#[cfg(target_os = "macos")]
 const TAG_FILTER_MDFIND_THRESHOLD: usize = 10000;
+
+/// 非 macOS 平台上 `tag:` 的拒绝信息。
+///
+/// 抽成常量而非内联字符串，是为了让平台无关的单测也能断言这条契约
+/// （本地 macOS 开发机跑不到 `#[cfg(not(target_os = "macos"))]` 分支）。
+/// 在 macOS 上该常量不被引用，故显式允许 dead_code。
+#[allow(dead_code)]
+pub const TAG_UNSUPPORTED_MESSAGE: &str =
+    "tag: 过滤器仅在 macOS 上受支持（当前平台没有 Finder 标签）";
 
 impl SearchCache {
     pub(crate) fn evaluate_expr(
@@ -827,6 +838,30 @@ impl SearchCache {
         options: SearchOptions,
         token: CancellationToken,
     ) -> Result<Option<Vec<SlabIndex>>> {
+        // `tag:` 依赖 macOS 的 Finder 标签（xattr + mdfind）。在非 macOS 平台上
+        // 静默返回空结果会让人以为「没有匹配文件」，所以这里显式拒绝。
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (argument, base, options, token);
+            bail!(TAG_UNSUPPORTED_MESSAGE);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            self.evaluate_tag_filter_native(argument, base, options, token)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn evaluate_tag_filter_native(
+        &mut self,
+        argument: &FilterArgument,
+        base: Option<Vec<SlabIndex>>,
+        options: SearchOptions,
+        token: CancellationToken,
+    ) -> Result<Option<Vec<SlabIndex>>> {
+        use cardinal_syntax::ArgumentKind;
+
         let raw_needles: Vec<String> = match &argument.kind {
             ArgumentKind::Bare | ArgumentKind::Phrase => {
                 let raw = argument.raw.trim();
@@ -990,6 +1025,7 @@ impl SearchCache {
         Some(false)
     }
 
+    #[cfg(target_os = "macos")]
     fn node_tags_match_any(
         &self,
         path: &Path,
@@ -1062,3 +1098,15 @@ mod ops;
 mod sizes;
 
 use self::{dates::*, filters::*, ops::*, sizes::*};
+
+#[cfg(test)]
+mod tag_message_tests {
+    use super::TAG_UNSUPPORTED_MESSAGE;
+
+    /// 错误信息必须同时点明过滤器和平台，否则前端/日志里无法定位。
+    #[test]
+    fn tag_unsupported_message_is_actionable() {
+        assert!(TAG_UNSUPPORTED_MESSAGE.contains("tag:"));
+        assert!(TAG_UNSUPPORTED_MESSAGE.contains("macOS"));
+    }
+}

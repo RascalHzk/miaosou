@@ -33,7 +33,7 @@
 | 本机冒烟运行（窗口 + 全局快捷键注册） | ✅ 通过（8s 存活，无 panic） |
 | Debian 10 容器内 `cargo check` / `cargo build`（webkit 4.0 链接） | ✅ 通过（产物 8.2MB x86-64，GLIBC ≤ 2.28） |
 | Debian 10 容器内 `deb` 打包 | ✅ 通过（**4.1MB / miaosou 0.4.0**，含 UI + 索引 + 实时监控 + 图标/缩略图/剪贴板 + AppStream 元数据） |
-| UOS V20 实机出图 / 中文输入 / 完整链路 | ⬜ 待验证 |
+| UOS V20 实机出图 / 中文输入 / 完整链路 | ✅ 已实机验证（0.4.0 的修复来自实机反馈；新版本仍需回归） |
 | 真实索引（fswalk + search-cache + slab-mmap 持久化） | ✅ 已完成（12 单测含持久化往返与旧数据迁移，运行时自检通过） |
 | inotify 实时监控（去抖/预算保护/降级对账） | ✅ 已完成（真实事件流测试：macOS + Debian 10） |
 | freedesktop 图标主题 + 缩略图缓存 | ✅ 已完成（图片/视频/PDF 走 `~/.cache/thumbnails`，未命中回退图标） |
@@ -120,11 +120,12 @@ cargo tauri dev            # 或 cargo tauri build --debug
 
 ## Debian 10 构建（对齐 UOS V20 的 glibc 2.28 基线）
 
-```bash
-./linux/scripts/build-debian10.sh
-```
+在已安装 Docker 和 Node.js 的开发机上，从仓库根目录执行：
 
-前置：Docker。产物在 `linux/src-tauri/target/release/bundle/deb/`。
+```bash
+(cd linux/ui && npm ci && npm run build)
+STAGE=bundle ./linux/scripts/build-debian10.sh
+```
 
 **不要**在高版本 Ubuntu/Debian 上构建后拿到 UOS 运行（会 `GLIBC_2.xx not found`）。
 
@@ -134,10 +135,10 @@ cargo tauri dev            # 或 cargo tauri build --debug
 
 | 文件 | 说明 |
 |---|---|
-| `linux/dist/miaosou_0.4.0_amd64.deb` | 4.2MB，真实 UI + 索引管线 + inotify 实时监控 + freedesktop 图标/缩略图 + 剪贴板 + 多桌面定位；sha256 `d6d06c0a…75d0`；`Depends: libayatana-appindicator3-1, libwebkit2gtk-4.0-37, libgtk-3-0` |
+| `linux/dist/miaosou_0.4.0_amd64.deb` | 4.2MB，含 UI、索引、实时监控、图标、缩略图、剪贴板和文件定位。依赖 `libayatana-appindicator3-1`、`libwebkit2gtk-4.0-37`、`libgtk-3-0`。 |
 | `linux/dist/miaosou` | `ELF 64-bit x86-64`，动态链接，**GLIBC ≤ 2.28** |
 
-> `linux/dist/` 是构建产物目录，已被 `.gitignore` 忽略；重新生成见下方构建命令。
+打包脚本将安装包及其 `.sha256` 文件写入 `linux/dist/`。在该目录运行 `sha256sum -c miaosou_0.4.0_amd64.deb.sha256` 可校验本次构建的安装包。
 
 在 UOS V20 上安装后：
 
@@ -220,7 +221,7 @@ sudo dpkg -i miaosou_0.4.0_amd64.deb
 - 缩略图只读 freedesktop 缓存，不自行解码/生成；缓存里没有的文件回退图标主题。
 - DDE `dde-file-manager --show` 的具体参数需在 UOS 真机确认（代码已按候选列表逐个尝试）。
 - Wayland 下全局快捷键受限（v1 依赖 X11 grab）。
-- `tag:` 标签过滤暂不支持（Linux 无 Finder 标签对应；`file-tags` 仅保留用于上游对照）。
+- `tag:` 标签过滤暂不支持：查询返回明确的「仅 macOS 支持」错误（Linux 无 Finder 标签对应）。
 
 ---
 

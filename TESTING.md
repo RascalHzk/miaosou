@@ -1,17 +1,26 @@
 # TESTING
 
-本仓有两套可运行单元（内核 crate 工作区、Linux 壳独立工作区）和一个前端项目，测试分层如下。
+Rust 测试分为根工作区、独立的 `search-cache` 和 Linux 壳三个单元，前端单独使用 Vitest。
 
 ## 1. 内核 crate（Rust 工作区）
 
 ```bash
-cargo test --workspace          # 全部内核 crate
-cargo test -p search-cache      # 只跑索引/查询
+cargo test --workspace          # 根 workspace（8 个 crate）
 cargo test -p cardinal-syntax   # 查询语法解析
+```
+
+`search-cache` 是**独立 workspace**（根 `Cargo.toml` 的 `exclude`），
+必须在它自己的目录里运行，`cargo test -p search-cache` 在根目录会报
+`package ID specification did not match any packages`：
+
+```bash
+cd search-cache && cargo test   # 索引/查询内核（1000+ 用例）
+cd search-cache && cargo clippy --all-targets -- -D warnings
 ```
 
 - 覆盖索引构建、持久化、查询语法、分词、取消令牌、slab 等平台无关逻辑。
 - 文件图标 / 实时监控的 Linux 实现在 `linux/src-tauri/src/icons.rs` 与 `watcher.rs`。
+- CI 里的 `search-cache` job 与根 workspace 分开跑（见第 6 节）。
 
 ## 2. Linux 壳（`linux/src-tauri`，独立工作区）
 
@@ -50,7 +59,9 @@ STAGE=bundle ./linux/scripts/build-debian10.sh   # 额外打 deb
 ```
 
 - 在 Debian 10（glibc 2.28，与 UOS V20 对齐）容器里编译，验证 webkit2gtk 4.0 / libsoup2 兼容性。
-- `FRESH=1` 丢弃缓存卷重建；产物在 `linux/dist/`（不入库）。
+- `FRESH=1` 丢弃缓存卷重建。
+- `STAGE=bundle` 会把 deb 复制回宿主机 `linux/dist/` 并生成 `.sha256`（该目录不入库）。
+  构建前务必先跑前端构建：`( cd linux/ui && npm ci && npm run build )`。
 
 ### 性能基准
 
@@ -93,6 +104,6 @@ MIAOSOU_RESCAN_INTERVAL_SECS=60 miaosou  # 监控降级时的全量对账间隔
 
 | 工作流 | 内容 |
 | --- | --- |
-| `.github/workflows/rust-ci.yml` | macOS 内核 crate：fmt / clippy / check / test；Ubuntu 上的 Linux 壳：fmt / clippy / 单测 / 真实事件流；`search-cache` 大语料 bench（push main 或 `perf:` PR） |
+| `.github/workflows/rust-ci.yml` | Ubuntu 上分别检查根工作区、`search-cache` 和 Linux 壳，含格式、Clippy、单元测试和壳层真实文件事件测试。推送到 main、手动触发或 PR 标题以 `perf:` 开头时另跑大语料基准。 |
 | `.github/workflows/frontend-ci.yml` | `linux/ui`：Prettier / ESLint / `tsc --noEmit` / vitest / `vite build` |
 | `.github/workflows/codeql.yml` | JavaScript/TypeScript 静态安全扫描 |

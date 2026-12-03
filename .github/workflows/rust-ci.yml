@@ -47,6 +47,45 @@ jobs:
       - name: Run ${{ matrix.name }}
         run: ${{ matrix.command }}
 
+  # search-cache 是独立 workspace（根 Cargo.toml 里 exclude），
+  # 所以上面的 `cargo test --workspace` 不会覆盖它的 1000+ 用例。
+  # 历史教训：0.3.5 改的正是 namepool + search-cache 的大小写不敏感路径，
+  # 当时这批测试完全没进 CI。
+  search-cache:
+    name: search-cache (${{ matrix.name }})
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: search-cache
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: fmt
+            command: cargo fmt -- --check
+          - name: clippy
+            command: cargo clippy --all-targets -- -D warnings
+          - name: test
+            command: cargo test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy, rustfmt
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: search-cache
+
+      - name: Run ${{ matrix.name }}
+        run: ${{ matrix.command }}
+
   linux-shell:
     name: Linux shell (Tauri v1)
     runs-on: ubuntu-22.04

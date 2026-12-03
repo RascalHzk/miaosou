@@ -623,6 +623,8 @@ fn content_filter_handles_unreadable_file() {
     let mut perms = fs::metadata(&unreadable).unwrap().permissions();
     perms.set_mode(0o000);
     fs::set_permissions(&unreadable, perms).unwrap();
+    // A privileged test process can still read a mode-000 file.
+    let can_read_restricted = fs::File::open(&unreadable).is_ok();
 
     let mut cache = SearchCache::walk_fs(dir);
     let indices = guard_indices(cache.search_with_options(
@@ -633,10 +635,15 @@ fn content_filter_handles_unreadable_file() {
         CancellationToken::noop(),
     ));
 
-    // Should only match readable file
-    assert_eq!(indices.len(), 1);
     let nodes = cache.expand_file_nodes(&indices);
-    assert!(nodes[0].path.ends_with("readable.txt"));
+    assert!(nodes.iter().any(|node| node.path.ends_with("readable.txt")));
+    assert_eq!(
+        nodes
+            .iter()
+            .any(|node| node.path.ends_with("unreadable.txt")),
+        can_read_restricted
+    );
+    assert_eq!(nodes.len(), 1 + usize::from(can_read_restricted));
 
     // Restore permissions for cleanup
     let mut perms = fs::metadata(&unreadable).unwrap().permissions();
